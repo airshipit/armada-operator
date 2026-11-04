@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,6 +35,7 @@ import (
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 
 	armadav1 "opendev.org/airship/armada-operator/api/v1"
+	"opendev.org/airship/armada-operator/pkg/postrender"
 )
 
 // Runner represents a Helm action runner capable of performing Helm
@@ -86,20 +89,10 @@ func (r *Runner) Install(ctx context.Context, ac armadav1.ArmadaChart, chrt *cha
 	defer r.mu.Unlock()
 	defer r.logBuffer.Reset()
 
-	install := action.NewInstall(r.config)
-	install.ReleaseName = ac.Name
-	install.Namespace = ac.Namespace
-	install.Timeout = time.Duration(int64(time.Second) * int64(ac.Spec.Wait.Timeout))
-
-	// HookOnly: wait for hooks only; Legacy: wait for all resources and hooks.
-	install.WaitStrategy = kube.HookOnlyStrategy
-	if ac.Spec.Wait.Native != nil && ac.Spec.Wait.Native.Enabled {
-		install.WaitStrategy = kube.LegacyStrategy
+	install, err := r.prepareInstall(ac)
+	if err != nil {
+		return nil, err
 	}
-	install.DisableOpenAPIValidation = true
-	install.CreateNamespace = true
-	// Force SSA to take ownership of CRD fields from any conflicting field manager.
-	install.ForceConflicts = true
 
 	reli, err := install.RunWithContext(ctx, chrt, values.AsMap())
 	if err != nil {
@@ -118,18 +111,10 @@ func (r *Runner) Upgrade(ctx context.Context, ac armadav1.ArmadaChart, chrt *cha
 	defer r.mu.Unlock()
 	defer r.logBuffer.Reset()
 
-	upgrade := action.NewUpgrade(r.config)
-	upgrade.Namespace = ac.Spec.Namespace
-	upgrade.Timeout = time.Duration(int64(time.Second) * int64(ac.Spec.Wait.Timeout))
-
-	// HookOnly: wait for hooks only; Legacy: wait for all resources and hooks.
-	upgrade.WaitStrategy = kube.HookOnlyStrategy
-	if ac.Spec.Wait.Native != nil && ac.Spec.Wait.Native.Enabled {
-		upgrade.WaitStrategy = kube.LegacyStrategy
+	upgrade, err := r.prepareUpgrade(ac)
+	if err != nil {
+		return nil, err
 	}
-	upgrade.DisableOpenAPIValidation = true
-        // to align with install behavior
-        upgrade.ForceConflicts = true
 
 	reli, err := upgrade.RunWithContext(ctx, ac.Name, chrt, values.AsMap())
 	if err != nil {
@@ -140,6 +125,124 @@ func (r *Runner) Upgrade(ctx context.Context, ac armadav1.ArmadaChart, chrt *cha
 		return nil, fmt.Errorf("unexpected release type: %T", reli)
 	}
 	return rel, nil
+}
+
+// PreflightUpgrade renders the upgrade for the given ArmadaChart, including
+// post-rendering, as a server-side dry run. It changes neither the release
+// nor any cluster object, so a post-render error can be reported before any
+// pre-upgrade action runs.
+func (r *Runner) PreflightUpgrade(ctx context.Context, ac armadav1.ArmadaChart, chrt *chart.Chart, values common.Values) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	defer r.logBuffer.Reset()
+
+	upgrade, err := r.prepareUpgrade(ac)
+	if err != nil {
+		return err
+	}
+	upgrade.DryRunStrategy = action.DryRunServer
+
+	_, err = upgrade.RunWithContext(ctx, ac.Name, chrt, values.AsMap())
+	return wrapActionErr(r.logBuffer, err)
+}
+
+// prepareInstall configures a Helm install action for the given ArmadaChart.
+func (r *Runner) prepareInstall(ac armadav1.ArmadaChart) (*action.Install, error) {
+	pr, err := postrender.New(&ac.Spec)
+	if err != nil {
+		return nil, err
+	}
+
+	install := action.NewInstall(r.config)
+	install.ReleaseName = ac.Name
+	install.Namespace = ac.Namespace
+	install.Timeout = time.Duration(int64(time.Second) * int64(ac.Spec.Wait.Timeout))
+
+	// HookOnly: wait for hooks only; Legacy: wait for all resources and hooks.
+	install.WaitStrategy = kube.HookOnlyStrategy
+	if ac.Spec.Wait.Native != nil && ac.Spec.Wait.Native.Enabled {
+		install.WaitStrategy = kube.LegacyStrategy
+	}
+	install.DisableOpenAPIValidation = true
+	install.CreateNamespace = true
+	install.ServerSideApply = ac.Spec.GetInstallServerSideApply()
+	// Force SSA to take ownership of CRD fields from any conflicting field
+	// manager. Helm rejects ForceConflicts without server-side apply.
+	install.ForceConflicts = ac.Spec.GetForceConflicts() && install.ServerSideApply
+	install.TakeOwnership = ac.Spec.TakeOwnership
+	install.DisableHooks = ac.Spec.DisableHooks
+	install.Labels = ac.Spec.ReleaseLabels
+	if ac.Spec.GetPostRenderStrategy() != armadav1.PostRenderStrategyDisabled {
+		install.PostRenderer = pr
+		install.PostRenderStrategy = action.PostRenderStrategy(ac.Spec.GetPostRenderStrategy())
+	}
+	return install, nil
+}
+
+// prepareUpgrade configures a Helm upgrade action for the given ArmadaChart.
+func (r *Runner) prepareUpgrade(ac armadav1.ArmadaChart) (*action.Upgrade, error) {
+	pr, err := postrender.New(&ac.Spec)
+	if err != nil {
+		return nil, err
+	}
+	last, err := r.ObserveLastRelease(ac)
+	if err != nil {
+		return nil, err
+	}
+
+	upgrade := action.NewUpgrade(r.config)
+	upgrade.Namespace = ac.Spec.Namespace
+	upgrade.Timeout = time.Duration(int64(time.Second) * int64(ac.Spec.Wait.Timeout))
+
+	// HookOnly: wait for hooks only; Legacy: wait for all resources and hooks.
+	upgrade.WaitStrategy = kube.HookOnlyStrategy
+	if ac.Spec.Wait.Native != nil && ac.Spec.Wait.Native.Enabled {
+		upgrade.WaitStrategy = kube.LegacyStrategy
+	}
+	upgrade.DisableOpenAPIValidation = true
+	upgrade.ServerSideApply = ac.Spec.GetUpgradeServerSideApply()
+	// To align with install behavior. Helm rejects ForceConflicts without
+	// server-side apply, which "auto" selects when the previous revision was
+	// applied client-side.
+	upgrade.ForceConflicts = ac.Spec.GetForceConflicts() && upgradeUsesServerSideApply(upgrade.ServerSideApply, last)
+	upgrade.TakeOwnership = ac.Spec.TakeOwnership
+	upgrade.DisableHooks = ac.Spec.DisableHooks
+	upgrade.MaxHistory = ac.Spec.Upgrade.GetMaxHistory()
+	upgrade.Labels = upgradeLabels(ac.Spec.ReleaseLabels, last)
+	if ac.Spec.GetPostRenderStrategy() != armadav1.PostRenderStrategyDisabled {
+		upgrade.PostRenderer = pr
+		upgrade.PostRenderStrategy = action.PostRenderStrategy(ac.Spec.GetPostRenderStrategy())
+	}
+	return upgrade, nil
+}
+
+// upgradeUsesServerSideApply resolves the upgrade server-side apply setting
+// the same way the Helm SDK does: "auto" follows the previous revision.
+func upgradeUsesServerSideApply(setting string, last *release.Release) bool {
+	if setting == "auto" {
+		return last != nil && last.ApplyMethod == string(release.ApplyMethodServerSideApply)
+	}
+	return setting == "true"
+}
+
+// upgradeLabels returns the release labels to pass to a Helm upgrade. Helm
+// merges them into the labels of the previous revision, so a label that is
+// no longer in the spec is passed as "null", which makes Helm remove it.
+func upgradeLabels(desired map[string]string, last *release.Release) map[string]string {
+	labels := maps.Clone(desired)
+	if last == nil {
+		return labels
+	}
+	for k := range last.Labels {
+		if _, ok := desired[k]; ok || slices.Contains(driver.GetSystemLabels(), k) {
+			continue
+		}
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		labels[k] = "null"
+	}
+	return labels
 }
 
 // Test runs a Helm test action for the given ArmadaChart.

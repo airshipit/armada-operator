@@ -17,6 +17,8 @@ limitations under the License.
 package v1
 
 import (
+	"strconv"
+
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,6 +39,16 @@ const ArmadaChartFinalizer = "finalizers.armada.airshipit.org"
 const ReadyCondition string = "Ready"
 const ReconcilingCondition string = "Reconciling"
 const ProgressingReason string = "Progressing"
+const PostRenderFailedReason string = "PostRenderFailed"
+
+const PostRenderStrategyNoHooks = "nohooks"
+const PostRenderStrategyCombined = "combined"
+const PostRenderStrategySeparate = "separate"
+const PostRenderStrategyDisabled = "disabled"
+
+// DefaultMaxHistory is the number of release revisions kept when
+// upgrade.max_history is not set.
+const DefaultMaxHistory = 10
 
 // ArmadaChartSpec defines the specification of ArmadaChart
 type ArmadaChartSpec struct {
@@ -63,8 +75,96 @@ type ArmadaChartSpec struct {
 	Test ArmadaChartTestOptions `json:"test,omitempty"`
 
 	// Upgrade holds the upgrade options for this Helm release.
+	// +kubebuilder:default={}
 	// +optional
 	Upgrade ArmadaChartUpgrade `json:"upgrade,omitempty"`
+
+	// PostRenderers holds the post-renderers applied, in order, to the
+	// rendered manifests before they are sent to Kubernetes.
+	// +optional
+	PostRenderers []PostRenderer `json:"post_renderers,omitempty"`
+
+	// PostRenderStrategy controls which rendered resources are passed to the
+	// post-renderers: 'nohooks' (regular templates only), 'combined' (hooks
+	// and regular templates in one stream) or 'separate' (hooks and regular
+	// templates in two streams). Ignored when PostRenderers is empty.
+	// +kubebuilder:validation:Enum=nohooks;combined;separate
+	// +kubebuilder:default=nohooks
+	// +optional
+	PostRenderStrategy string `json:"post_render_strategy,omitempty"`
+
+	// ServerSideApply selects server-side apply. When unset, install uses
+	// server-side apply and upgrade reuses the apply method of the previous
+	// release revision.
+	// +optional
+	ServerSideApply *bool `json:"server_side_apply,omitempty"`
+
+	// ForceConflicts makes server-side apply take ownership of fields owned
+	// by other field managers. It is ignored when client-side apply is used.
+	// +kubebuilder:default=true
+	// +optional
+	ForceConflicts *bool `json:"force_conflicts,omitempty"`
+
+	// TakeOwnership adopts existing resources that are not annotated as
+	// belonging to this Helm release.
+	// +optional
+	TakeOwnership bool `json:"take_ownership,omitempty"`
+
+	// DisableHooks skips running chart hooks on install and upgrade.
+	// +optional
+	DisableHooks bool `json:"disable_hooks,omitempty"`
+
+	// ReleaseLabels are set on the Helm release storage object.
+	// +optional
+	ReleaseLabels map[string]string `json:"release_labels,omitempty"`
+}
+
+// PostRenderer defines a post-renderer applied to the rendered manifests.
+type PostRenderer struct {
+	// Kustomize applies kustomize patches to the rendered manifests.
+	// +optional
+	Kustomize *KustomizePostRenderer `json:"kustomize,omitempty"`
+}
+
+// KustomizePostRenderer defines the kustomize options of a post-renderer.
+type KustomizePostRenderer struct {
+	// Patches are strategic merge or JSON6902 patches, applied in order.
+	// +optional
+	Patches []KustomizePatch `json:"patches,omitempty"`
+}
+
+// KustomizePatch defines a kustomize patch and the resources it targets.
+type KustomizePatch struct {
+	// Patch is a strategic merge patch or a JSON6902 patch, as YAML or JSON.
+	// +kubebuilder:validation:MinLength=1
+	Patch string `json:"patch"`
+
+	// Target selects the resources to patch. A strategic merge patch without
+	// a target applies to the resource named in the patch itself.
+	// +optional
+	Target *KustomizeSelector `json:"target,omitempty"`
+}
+
+// KustomizeSelector selects resources by kustomize selector fields. Field
+// names follow kustomize so patches can be copied from kustomize and Flux.
+type KustomizeSelector struct {
+	// +optional
+	Group string `json:"group,omitempty"`
+	// +optional
+	Version string `json:"version,omitempty"`
+	// +optional
+	Kind string `json:"kind,omitempty"`
+	// +optional
+	Name string `json:"name,omitempty"`
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+	// LabelSelector is a Kubernetes label selector expression.
+	// +optional
+	LabelSelector string `json:"labelSelector,omitempty"`
+	// AnnotationSelector is a Kubernetes label selector expression matched
+	// against annotations.
+	// +optional
+	AnnotationSelector string `json:"annotationSelector,omitempty"`
 }
 
 // ArmadaChartSource defines the location options of Helm Release for ArmadaChart
@@ -110,6 +210,14 @@ type ArmadaChartWaitResource struct {
 
 type ArmadaChartUpgrade struct {
 	PreUpgrade ArmadaChartPreUpgrade `json:"pre,omitempty"`
+
+	// MaxHistory limits the number of release revisions kept in Helm
+	// storage. 0 means unlimited.
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxHistory *int `json:"max_history,omitempty"`
+
 }
 
 type ArmadaChartPreUpgrade struct {
@@ -183,6 +291,57 @@ type ArmadaChartStatus struct {
 	// waited for or not.
 	// +optional
 	WaitCompleted bool `json:"waitCompleted,omitempty"`
+
+	// LastAppliedPostRenderersDigest is the digest of the post-renderers and
+	// post-render strategy of the last successful install or upgrade.
+	// +optional
+	LastAppliedPostRenderersDigest string `json:"lastAppliedPostRenderersDigest,omitempty"`
+}
+
+// GetPostRenderStrategy returns the post-render strategy, defaulting to
+// PostRenderStrategyNoHooks.
+func (in *ArmadaChartSpec) GetPostRenderStrategy() string {
+	if in.PostRenderStrategy == "" {
+		return PostRenderStrategyNoHooks
+	}
+	return in.PostRenderStrategy
+}
+
+// GetForceConflicts returns whether server-side apply forces conflicts,
+// defaulting to true.
+func (in *ArmadaChartSpec) GetForceConflicts() bool {
+	if in.ForceConflicts == nil {
+		return true
+	}
+	return *in.ForceConflicts
+}
+
+// GetInstallServerSideApply returns the server-side apply setting for
+// install, where unset means true.
+func (in *ArmadaChartSpec) GetInstallServerSideApply() bool {
+	if in.ServerSideApply == nil {
+		return true
+	}
+	return *in.ServerSideApply
+}
+
+// GetUpgradeServerSideApply returns the server-side apply setting for
+// upgrade as the Helm SDK expects it: "auto" when unset, else "true" or
+// "false".
+func (in *ArmadaChartSpec) GetUpgradeServerSideApply() string {
+	if in.ServerSideApply == nil {
+		return "auto"
+	}
+	return strconv.FormatBool(*in.ServerSideApply)
+}
+
+// GetMaxHistory returns the maximum number of release revisions to keep,
+// defaulting to DefaultMaxHistory.
+func (in *ArmadaChartUpgrade) GetMaxHistory() int {
+	if in.MaxHistory == nil {
+		return DefaultMaxHistory
+	}
+	return *in.MaxHistory
 }
 
 // ArmadaChartProgressing resets any failures and registers progress toward

@@ -8,5 +8,35 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
     app.kubernetes.io/created-by: armada-operator
   name: armadachart-sample
-spec:
-  # TODO(user): Add fields here
+data:
+  chart_name: sample
+  release: sample
+  namespace: default
+  source:
+    type: tar
+    location: https://example.com/charts/sample-0.1.0.tgz
+    subpath: sample
+  values: {}
+  wait:
+    timeout: 300
+  upgrade:
+    max_history: 10
+  post_render_strategy: nohooks
+  post_renderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: Deployment
+              labelSelector: app.kubernetes.io/name=sample
+            patch: |
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: not-used
+              spec:
+                template:
+                  spec:
+                    tolerations:
+                      - key: node-role.kubernetes.io/control-plane
+                        operator: Exists
+                        effect: NoSchedule

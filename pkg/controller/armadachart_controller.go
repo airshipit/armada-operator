@@ -66,6 +66,7 @@ import (
 
 	armadav1 "opendev.org/airship/armada-operator/api/v1"
 	"opendev.org/airship/armada-operator/pkg/kube"
+	"opendev.org/airship/armada-operator/pkg/postrender"
 	"opendev.org/airship/armada-operator/pkg/runner"
 	"opendev.org/airship/armada-operator/pkg/waitutil"
 )
@@ -195,6 +196,14 @@ func (r *ArmadaChartReconciler) reconcileChart(ctx context.Context,
 		return armadav1.ArmadaChartNotReady(ac, "GetLastReleaseFailed", "failed to get last release revision"), err
 	}
 
+	// Reject an invalid post-renderer configuration before any Helm action
+	// or pre-upgrade step runs.
+	if ac.Spec.GetPostRenderStrategy() != armadav1.PostRenderStrategyDisabled {
+		if _, err := postrender.New(&ac.Spec); err != nil {
+			return postRenderNotReady(ac, rel, err), err
+		}
+	}
+
 	if rel == nil {
 		log.Info("helm install has started")
 		rel, err = run.Install(ctx, ac, chrt, vals)
@@ -205,18 +214,36 @@ func (r *ArmadaChartReconciler) reconcileChart(ctx context.Context,
 			return armadav1.ArmadaChartNotReady(ac, "UpdateStatusFailed", updateStatusErr.Error()), updateStatusErr
 		}
 
-		if rel.Info.Status == releasecommon.StatusDeployed && !isUpdateRequired(ctx, rel, chrt, vals) {
+		if rel.Info.Status == releasecommon.StatusDeployed && !isUpdateRequired(ctx, ac, rel, chrt, vals) {
 			log.Info("no updates found, skipping upgrade")
 			return r.finalizeRelease(ctx, run, restCfg, ac)
 		}
 
-		if rel.Info.Status.IsPending() {
+		pending := rel.Info.Status.IsPending()
+		if pending {
 			log.Info("warning: release in pending state, unlocking")
 			rel.SetStatus(releasecommon.StatusFailed, fmt.Sprintf("release unlocked from stale state"))
 			if err = run.UpdateReleaseStatus(rel); err != nil {
 				return armadav1.ArmadaChartNotReady(ac, "UpdateHelmStatusFailed", err.Error()), err
 			}
-		} else {
+		}
+
+		// Post-render the upgrade as a dry run before any pre-upgrade action
+		// changes the cluster, so that a post-render error leaves both the
+		// release and its resources untouched. Other dry-run errors are left
+		// for the real upgrade to report.
+		if ac.Spec.GetPostRenderStrategy() != armadav1.PostRenderStrategyDisabled {
+			if postrender.HasPatches(&ac.Spec) {
+				if err := run.PreflightUpgrade(ctx, ac, chrt, vals); err != nil {
+					if postrender.IsError(err) {
+						return postRenderNotReady(ac, rel, err), err
+					}
+					log.Info(fmt.Sprintf("upgrade dry run failed, continuing: %s", err.Error()))
+				}
+			}
+		}
+
+		if !pending {
 			for _, delRes := range ac.Spec.Upgrade.PreUpgrade.Delete {
 				log.Info(fmt.Sprintf("deleting all %ss in %s ns with labels %v", delRes.Type, ac.Spec.Namespace, delRes.Labels))
 				obj, objList := new(client.Object), new(client.ObjectList)
@@ -358,13 +385,20 @@ func (r *ArmadaChartReconciler) reconcileChart(ctx context.Context,
 			rel, err = run.Install(ctx, ac, chrt, vals)
 		} else {
 			log.Info("helm upgrade has started")
+			lastRel := rel
 			rel, err = run.Upgrade(ctx, ac, chrt, vals)
 			if err != nil {
 				// Uninstalling deletes every resource the release owns. Only do
 				// that when the release itself is wedged, never because of a
 				// transient infrastructure failure, which a later reconcile can
-				// retry without destroying running workloads.
-				if isRetryableUpgradeError(err) {
+				// retry without destroying running workloads, nor because of a
+				// post-render error, which happens before anything is sent to
+				// Kubernetes and would make the reinstall fail the same way.
+				switch upgradeFailureActionFor(err) {
+				case keepReleasePostRenderFailed:
+					log.Info(fmt.Sprintf("Upgrade failed in post-render, keeping existing release: %s", err.Error()))
+					return postRenderNotReady(ac, lastRel, err), err
+				case keepReleaseRetry:
 					log.Info(fmt.Sprintf("Upgrade failed with a retryable error, keeping existing release: %s", err.Error()))
 					err = fmt.Errorf("retryable upgrade failure: %s", err.Error())
 					return armadav1.ArmadaChartNotReady(ac, "UpgradeRetryableFailure", err.Error()), err
@@ -383,11 +417,17 @@ func (r *ArmadaChartReconciler) reconcileChart(ctx context.Context,
 	}
 
 	if err != nil {
+		// Only installs reach this point with a post-render error, and an
+		// install that fails in post-render has not created a release.
+		if postrender.IsError(err) {
+			return postRenderNotReady(ac, nil, err), err
+		}
 		err = fmt.Errorf("failed to install/upgrade helm release: %s", err.Error())
 		return armadav1.ArmadaChartNotReady(ac, "InstallUpgradeFailed", err.Error()), err
 	}
 	ac.Status.HelmStatus = string(rel.Info.Status)
 	ac.Status.LastAppliedChartSource = ac.Spec.Source.Location
+	ac.Status.LastAppliedPostRenderersDigest = postrender.Digest(&ac.Spec)
 	if err := r.patchStatus(ctx, &ac); err != nil {
 		log.Error(err, "unable to update armadachart status")
 	}
@@ -464,6 +504,43 @@ func isRetryableUpgradeError(err error) bool {
 	}
 
 	return false
+}
+
+// upgradeFailureAction is what the controller does after a failed upgrade.
+type upgradeFailureAction int
+
+const (
+	// uninstallAndReinstall clears a release that only a reinstall can fix.
+	uninstallAndReinstall upgradeFailureAction = iota
+	// keepReleaseRetry keeps the release after a transient failure.
+	keepReleaseRetry
+	// keepReleasePostRenderFailed keeps the release after a post-render
+	// error, which happens before anything is sent to Kubernetes.
+	keepReleasePostRenderFailed
+)
+
+// upgradeFailureActionFor decides how to handle a failed Helm upgrade.
+func upgradeFailureActionFor(err error) upgradeFailureAction {
+	switch {
+	case postrender.IsError(err):
+		return keepReleasePostRenderFailed
+	case isRetryableUpgradeError(err):
+		return keepReleaseRetry
+	}
+	return uninstallAndReinstall
+}
+
+// postRenderNotReady registers a post-render failure. Post-rendering runs
+// before anything is sent to Kubernetes, so the release rel, if any, is
+// unchanged and the Helm status is left as it is.
+func postRenderNotReady(ac armadav1.ArmadaChart, rel *release.Release, err error) armadav1.ArmadaChart {
+	var msg string
+	if rel != nil {
+		msg = fmt.Sprintf("post-render failed, release %s left at revision %d: %s", rel.Name, rel.Version, err.Error())
+	} else {
+		msg = fmt.Sprintf("post-render failed, no release installed: %s", err.Error())
+	}
+	return armadav1.ArmadaChartNotReady(ac, armadav1.PostRenderFailedReason, msg)
 }
 
 func (r *ArmadaChartReconciler) waitRelease(ctx context.Context, restCfg *rest.Config, hr armadav1.ArmadaChart) (armadav1.ArmadaChart, error) {
@@ -848,7 +925,7 @@ func equalFinalizers(a, b []string) bool {
 	return slices.Equal(a, b)
 }
 
-func isUpdateRequired(ctx context.Context, release *release.Release, chrt *chart.Chart, vals common.Values) bool {
+func isUpdateRequired(ctx context.Context, ac armadav1.ArmadaChart, release *release.Release, chrt *chart.Chart, vals common.Values) bool {
 	log := ctrl.LoggerFrom(ctx)
 
 	// ModTime is not part of the rendered output,
@@ -869,6 +946,10 @@ func isUpdateRequired(ctx context.Context, release *release.Release, chrt *chart
 	case !cmp.Equal(release.Chart.CRDObjects(), chrt.CRDObjects(), cmpopts.EquateEmpty(), ignoreModTime):
 		log.Info("There are chart CRD diffs found")
 		log.Info(cmp.Diff(release.Chart.CRDObjects(), chrt.CRDObjects(), cmpopts.EquateEmpty(), ignoreModTime))
+		return true
+
+	case postrender.Digest(&ac.Spec) != ac.Status.LastAppliedPostRenderersDigest:
+		log.Info("There are post-renderer diffs found")
 		return true
 	}
 	return false

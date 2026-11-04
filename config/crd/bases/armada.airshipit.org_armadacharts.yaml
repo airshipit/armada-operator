@@ -12,6 +12,8 @@ spec:
     listKind: ArmadaChartList
     plural: armadacharts
     singular: armadachart
+    shortNames:
+    - ac
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
@@ -52,12 +54,102 @@ spec:
               chart_name:
                 description: ChartName is name of ArmadaChart
                 type: string
+              disable_hooks:
+                description: DisableHooks skips running chart hooks on install and
+                  upgrade.
+                type: boolean
+              force_conflicts:
+                default: true
+                description: |-
+                  ForceConflicts makes server-side apply take ownership of fields owned
+                  by other field managers. It is ignored when client-side apply is used.
+                type: boolean
               namespace:
                 description: Namespace is a namespace for ArmadaChart
                 type: string
+              post_render_strategy:
+                default: nohooks
+                description: |-
+                  PostRenderStrategy controls which rendered resources are passed to the
+                  post-renderers: 'nohooks' (regular templates only), 'combined' (hooks
+                  and regular templates in one stream) or 'separate' (hooks and regular
+                  templates in two streams). Ignored when PostRenderers is empty.
+                enum:
+                - nohooks
+                - combined
+                - separate
+                - disabled
+                type: string
+              post_renderers:
+                description: |-
+                  PostRenderers holds the post-renderers applied, in order, to the
+                  rendered manifests before they are sent to Kubernetes.
+                items:
+                  description: PostRenderer defines a post-renderer applied to the
+                    rendered manifests.
+                  properties:
+                    kustomize:
+                      description: Kustomize applies kustomize patches to the rendered
+                        manifests.
+                      properties:
+                        patches:
+                          description: Patches are strategic merge or JSON6902 patches,
+                            applied in order.
+                          items:
+                            description: KustomizePatch defines a kustomize patch
+                              and the resources it targets.
+                            properties:
+                              patch:
+                                description: Patch is a strategic merge patch or a
+                                  JSON6902 patch, as YAML or JSON.
+                                minLength: 1
+                                type: string
+                              target:
+                                description: |-
+                                  Target selects the resources to patch. A strategic merge patch without
+                                  a target applies to the resource named in the patch itself.
+                                properties:
+                                  annotationSelector:
+                                    description: |-
+                                      AnnotationSelector is a Kubernetes label selector expression matched
+                                      against annotations.
+                                    type: string
+                                  group:
+                                    type: string
+                                  kind:
+                                    type: string
+                                  labelSelector:
+                                    description: LabelSelector is a Kubernetes label
+                                      selector expression.
+                                    type: string
+                                  name:
+                                    type: string
+                                  namespace:
+                                    type: string
+                                  version:
+                                    type: string
+                                type: object
+                            required:
+                            - patch
+                            type: object
+                          type: array
+                      type: object
+                  type: object
+                type: array
               release:
                 description: Release is a name of corresponding Helm Release of ArmadaChart
                 type: string
+              release_labels:
+                additionalProperties:
+                  type: string
+                description: ReleaseLabels are set on the Helm release storage object.
+                type: object
+              server_side_apply:
+                description: |-
+                  ServerSideApply selects server-side apply. When unset, install uses
+                  server-side apply and upgrade reuses the apply method of the previous
+                  release revision.
+                type: boolean
               source:
                 description: Source is a source location of Helm Chart *.tgz
                 properties:
@@ -68,6 +160,11 @@ spec:
                   type:
                     type: string
                 type: object
+              take_ownership:
+                description: |-
+                  TakeOwnership adopts existing resources that are not annotated as
+                  belonging to this Helm release.
+                type: boolean
               test:
                 description: Test holds the test parameters for this Helm release.
                 properties:
@@ -77,8 +174,16 @@ spec:
                     type: boolean
                 type: object
               upgrade:
+                default: {}
                 description: Upgrade holds the upgrade options for this Helm release.
                 properties:
+                  max_history:
+                    default: 10
+                    description: |-
+                      MaxHistory limits the number of release revisions kept in Helm
+                      storage. 0 means unlimited.
+                    minimum: 0
+                    type: integer
                   pre:
                     properties:
                       cleanup:
@@ -229,6 +334,11 @@ spec:
                   state. It is reset after a successful reconciliation.
                 format: int64
                 type: integer
+              lastAppliedPostRenderersDigest:
+                description: |-
+                  LastAppliedPostRenderersDigest is the digest of the post-renderers and
+                  post-render strategy of the last successful install or upgrade.
+                type: string
               lastAttemptedChartSource:
                 description: LastAppliedChartSource is the URL of chart of the last
                   reconciliation attempt
